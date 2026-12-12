@@ -102,7 +102,7 @@ def counter_field(packets: tuple[Packet, ...], skip: set[int]) -> Finding | None
                     if not vals:
                         continue
                     starts.add(vals[0])
-                    if any(b - a != 1 for a, b in zip(vals, vals[1:])):
+                    if any((b - a) & 0xFFFF != 1 for a, b in zip(vals, vals[1:])):
                         ok = False
                         break
                 if not ok:
