@@ -74,3 +74,13 @@ def test_no_false_checksum_on_random_data():
     rng = random.Random(9)
     P = tuple(Packet(i, 1, 0.0, "c2s", rng.randbytes(20)) for i in range(1, 30))
     assert d.checksum(P) is None
+
+
+def test_counter_field_wraps_at_u16_boundary():
+    pkts = tuple(
+        Packet(i + 1, 1, float(i), "c2s", b"ZQ" + seq.to_bytes(2, "big") + b"\x01")
+        for i, seq in enumerate((65534, 65535, 0, 1))
+    )
+    seq = d.counter_field(pkts, skip={0, 1})
+    assert seq is not None
+    assert seq.detail == {"offset": 2, "endian": "big", "start": 65534}
