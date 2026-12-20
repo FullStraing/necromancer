@@ -113,10 +113,19 @@ class SpecServer:
                         st = bytes.fromhex(s.default_status_hex)
                     await send(c["status"], st)
                 elif ftype in (c["set_brightness"], c["set_color"]):
+                    field = "brightness" if ftype == c["set_brightness"] else "color"
+                    expected = s.payload_sizes.get(f"set_{field}", s.status_fields.get(field, [0, 0])[1])
+                    # A malformed SET must never be ACKed or applied: an empty brightness
+                    # payload used to kill the connection handler, and a short color
+                    # payload truncated the stored STATUS. Reject it like an
+                    # out-of-range value and keep serving this connection.
+                    if field not in s.status_fields or len(payload) != expected:
+                        if "error" in c:
+                            await send(c["error"], bytes([3]) + rseq.to_bytes(2, "little"))
+                        continue
                     if ftype == c["set_brightness"] and payload[0] > s.brightness_max and "error" in c:
                         await send(c["error"], bytes([3]) + rseq.to_bytes(2, "little"))
                         continue
-                    field = "brightness" if ftype == c["set_brightness"] else "color"
                     st = self.lamps.get(device, bytes.fromhex(s.default_status_hex))
                     self.lamps = {**self.lamps, device: self._status_after(st, field, payload)}
                     ack_seq = (rseq + 7) & 0xFFFF if "ack_wrong_seq" in self.m else rseq

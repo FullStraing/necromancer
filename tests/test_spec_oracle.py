@@ -1,9 +1,12 @@
+import asyncio
+
 import pytest
 
 from necromancer.evidence import load_traffic, subsample
 from necromancer.journal import Entry, Journal
 from necromancer.oracle import probe
 from necromancer.spec import derive
+from necromancer.spec_server import SpecCodec, SpecServer
 
 
 @pytest.fixture(scope="module")
@@ -52,3 +55,45 @@ def test_journal_versions_are_immutable(tmp_path):
     assert len((tmp_path / "j.jsonl").read_text().splitlines()) == 2
     with pytest.raises(Exception):
         Entry(id="", claim="x", status="open", confidence=2, source="meta")
+
+
+async def test_malformed_set_frames_are_rejected_not_applied(derivation):
+    """An empty SET_BRIGHTNESS used to kill the connection handler (IndexError)
+    and a short SET_COLOR was ACKed while truncating the stored STATUS."""
+    spec = derivation.spec
+    codec = SpecCodec(spec)
+    server = SpecServer(spec)
+    port = await server.start()
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+
+    async def send(ftype, payload, seq=1):
+        writer.write(codec.encode(ftype, seq, payload))
+        await writer.drain()
+
+    async def recv():
+        head = await asyncio.wait_for(reader.readexactly(spec.header_len), 2)
+        length = int.from_bytes(head[spec.len_off:spec.len_off + 2], spec.len_endian)
+        rest = await asyncio.wait_for(reader.readexactly(length + 2), 2)
+        return head[spec.type_off], rest[:length]
+
+    try:
+        await send(spec.codes["hello"], b"device1234")
+        assert (await recv())[0] == spec.codes["challenge"]
+        await send(spec.codes["set_color"], b"\x01")          # 1 of 3 bytes
+        assert (await recv())[0] == spec.codes["error"]
+        await send(spec.codes["set_brightness"], b"")         # empty payload
+        assert (await recv())[0] == spec.codes["error"]
+        await send(spec.codes["get_status"], b"")
+        ftype, status = await recv()
+        assert ftype == spec.codes["status"]
+        assert status == bytes.fromhex(spec.default_status_hex)  # state untouched
+        # The connection and server survive: a well-formed SET still works.
+        await send(spec.codes["set_brightness"], bytes([42]))
+        assert (await recv())[0] == spec.codes["ack"]
+        await send(spec.codes["get_status"], b"")
+        _, status = await recv()
+        off, _ = spec.status_fields["brightness"]
+        assert status[off] == 42 and len(status) == len(bytes.fromhex(spec.default_status_hex))
+    finally:
+        writer.close()
+        await server.stop()
