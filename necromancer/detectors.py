@@ -1,7 +1,9 @@
 """Deterministic detectors. Each returns a Finding that holds for EVERY packet (verified) or None.
 
 Detectors assume nothing about the layout: they search offsets, widths, endianness and CRC
-parameters exhaustively and only report rules with zero counterexamples.
+parameters exhaustively and only report rules with zero counterexamples. Zero counterexamples
+over zero evidence proves nothing, though: empty captures and degenerate payloads (a counter
+that never increments, an empty nonce) return None instead of a vacuous "verified" finding.
 """
 from __future__ import annotations
 
@@ -27,6 +29,8 @@ def _u16(data: bytes, off: int, endian: str) -> int:
 
 
 def constant_prefix(packets: tuple[Packet, ...]) -> Finding | None:
+    if not packets:
+        return None
     shortest = min(len(p.data) for p in packets)
     n = 0
     while n < shortest and len({p.data[n] for p in packets}) == 1:
@@ -56,6 +60,8 @@ def counterexample_for_length(packets: tuple[Packet, ...], off: int, endian: str
 
 
 def checksum(packets: tuple[Packet, ...]) -> Finding | None:
+    if not packets:
+        return None
     for algo in CATALOG:
         for start in range(MAX_HEADER):
             for endian in ("little", "big"):
@@ -71,6 +77,8 @@ def _crc_ok(data: bytes, algo: Crc16, start: int, endian: str) -> bool:
 
 def crc_matches_anywhere(packets: tuple[Packet, ...], start: int) -> list[str]:
     """Which catalog CRCs (either endianness) explain ALL packets when coverage begins at `start`."""
+    if not packets:
+        return []
     return [a.name for a in CATALOG for e in ("little", "big") if all(_crc_ok(p.data, a, start, e) for p in packets)]
 
 
@@ -95,6 +103,7 @@ def counter_field(packets: tuple[Packet, ...], skip: set[int]) -> Finding | None
             continue
         for endian in ("little", "big"):
             starts: set[int] = set()
+            increments = 0
             ok = True
             for pkts in by_session.values():
                 for d in ("c2s", "s2c"):
@@ -102,12 +111,15 @@ def counter_field(packets: tuple[Packet, ...], skip: set[int]) -> Finding | None
                     if not vals:
                         continue
                     starts.add(vals[0])
+                    increments += len(vals) - 1
                     if any((b - a) & 0xFFFF != 1 for a, b in zip(vals, vals[1:])):
                         ok = False
                         break
                 if not ok:
                     break
-            if ok and len(starts) == 1:
+            # One packet per direction per session never shows a +1 step: any constant
+            # field would "verify" as a counter, so require an observed increment.
+            if ok and increments > 0 and len(starts) == 1:
                 start = next(iter(starts))
                 return Finding("seq", f"u16 {endian}-endian at offset {off} is a per-direction counter starting at {start}, +1 per frame",
                                {"offset": off, "endian": endian, "start": start},
@@ -173,7 +185,9 @@ def challenge_transform(packets: tuple[Packet, ...], lay: Layout, ch_type: int, 
     pairs = []
     for pkts in sessions(packets).values():
         for a, b in zip(pkts, pkts[1:]):
-            if a.data[lay.type_off] == ch_type and b.data[lay.type_off] == resp_type:
+            # An empty nonce is matched by every transform; it is no evidence for any of them.
+            if (a.data[lay.type_off] == ch_type and b.data[lay.type_off] == resp_type
+                    and payload(a, lay) and payload(b, lay)):
                 pairs.append((a, b))
     if not pairs:
         return None
@@ -205,6 +219,8 @@ def state_echo(packets: tuple[Packet, ...], lay: Layout, set_type: int, status_t
     if not obs:
         return None
     k = len(obs[0][0])
+    if k == 0:
+        return None  # an empty set value "echoes" at every offset; that proves nothing
     for off in range(len(payload(obs[0][1], lay)) - k + 1):
         if all(payload(s, lay)[off:off + k] == v for v, s in obs):
             return Finding(f"state_{set_type:02x}", f"STATUS payload[{off}:{off + k}] reflects the last accepted 0x{set_type:02x} value",
@@ -216,7 +232,7 @@ def rejection_threshold(packets: tuple[Packet, ...], lay: Layout, set_type: int,
     accepted, rejected = [], []
     for pkts in sessions(packets).values():
         for a, b in zip(pkts, pkts[1:]):
-            if a.data[lay.type_off] == set_type and b.dir == "s2c":
+            if a.data[lay.type_off] == set_type and b.dir == "s2c" and payload(a, lay):
                 (rejected if b.data[lay.type_off] == err_type else accepted).append((payload(a, lay)[0], b.idx))
     if not accepted or not rejected:
         return None

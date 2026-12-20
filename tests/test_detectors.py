@@ -84,3 +84,42 @@ def test_counter_field_wraps_at_u16_boundary():
     seq = d.counter_field(pkts, skip={0, 1})
     assert seq is not None
     assert seq.detail == {"offset": 2, "endian": "big", "start": 65534}
+
+
+def test_no_vacuous_findings_on_empty_capture():
+    # all() over zero packets is True; that must not "verify" a CRC, and the
+    # prefix detector must not crash on min() of an empty capture.
+    assert d.constant_prefix(()) is None
+    assert d.checksum(()) is None
+    assert d.crc_matches_anywhere((), 0) == []
+    assert d.counter_field((), skip=set()) is None
+
+
+def test_counter_requires_an_observed_increment():
+    # One packet per direction per session: the constant bytes at offset 2
+    # never increment, so calling them a +1 counter would be vacuous.
+    pkts, idx = [], 0
+    for s in (1, 2, 3):
+        for direction in ("c2s", "s2c"):
+            idx += 1
+            pkts.append(Packet(idx, s, float(idx), direction, b"AB\x00\x07\x01\x02"))
+    assert d.counter_field(tuple(pkts), skip={0, 1}) is None
+
+
+def test_empty_payloads_are_not_evidence():
+    lay = d.Layout(header_len=4, type_off=2, seq_off=3, seq_endian="little",
+                   len_off=0, len_endian="little")
+
+    def frame(t, payload=b""):
+        return len(payload).to_bytes(2, "little") + bytes([t, 1]) + payload + b"\0\0"
+
+    # Empty nonce: every transform matches it, so none is verified.
+    handshake = (Packet(1, 1, 0.0, "s2c", frame(0x10)), Packet(2, 1, 1.0, "c2s", frame(0x11)))
+    assert d.challenge_transform(handshake, lay, 0x10, 0x11) is None
+    # Empty set value: it "echoes" at offset 0 with width 0.
+    echo = (Packet(1, 1, 0.0, "c2s", frame(0x20)), Packet(2, 1, 1.0, "s2c", frame(0x30, b"\x01\x02\x03")),
+            Packet(3, 1, 2.0, "c2s", frame(0x21)), Packet(4, 1, 3.0, "s2c", frame(0x31, b"\x01\x02\x03")))
+    assert d.state_echo(echo, lay, 0x20, 0x31, 0x3F) is None
+    # Empty set payload must not crash the threshold detector.
+    rejected = (Packet(1, 1, 0.0, "c2s", frame(0x20)), Packet(2, 1, 1.0, "s2c", frame(0x3F, b"\x03")))
+    assert d.rejection_threshold(rejected, lay, 0x20, 0x3F) is None
